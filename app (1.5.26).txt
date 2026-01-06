@@ -1,0 +1,533 @@
+library(shiny)
+library(bslib)
+library(tidyverse)
+library(qs2)
+library(gt)
+library(mapdeck)
+library(sf)
+library(geosphere)
+library(plotly)
+library(showtext)
+
+# 1. Add Google Font
+font_add_google("News Cycle", "newscycle")
+
+# 2. Tell all future plots to use showtext for font rendering:
+showtext_auto()
+
+# --- DATA PREP ---
+data <- qs_read("../predicted/school_preds_all_kpis.qs2") %>%
+  mutate(code_name = paste0(sch_code," - ",common_name))
+
+kpis_all <- qs_read("../data/kpis_all_school.qs2") %>%
+  mutate(Rate_Trunc = Rate_Trunc / 100)
+
+preds <- qs_read("../predicted/school_preds_all_kpis.qs2") %>%
+  mutate(
+    code_name = paste0(sch_code, " - ", common_name),
+    year = as.character(year),
+    kpi  = as.character(kpi),
+    subgroup_desc = as.character(subgroup_desc)
+  )
+
+perc_disadv <- kpis_all %>%
+  filter(
+    KPI == "RegularAttendance",
+    SubgroupDesc %in% c("All Students", "Disadvantaged"),
+    Year == "2025"
+  ) %>%
+  dplyr::select(SchCode, SubgroupDesc, Denominator) %>%
+  pivot_wider(names_from = SubgroupDesc, values_from = Denominator) %>%
+  mutate(
+    perc_disadv = Disadvantaged / `All Students`,
+    rank_disadv = percent_rank(perc_disadv),
+    flag_disadv = ifelse(rank_disadv >= 0.5, "Y", "N")
+  ) %>%
+  dplyr::select(SchCode, perc_disadv)
+
+# --- Complex Area lookup (one row per school; most recent year available) ---
+complex_lookup <- kpis_all %>%
+  mutate(Year_num = suppressWarnings(as.integer(Year))) %>%
+  filter(!is.na(ComplexAreaName), !is.na(Year_num)) %>%
+  arrange(SchCode, desc(Year_num)) %>%
+  distinct(SchCode, .keep_all = TRUE) %>%
+  select(SchCode, ComplexAreaName)
+
+theme_clean <- function() {
+  theme_minimal(base_family = "newscycle") +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold"),
+      axis.title = element_text(face = "bold"),
+      strip.text = element_text(face = "bold", size = rel(1), hjust = 0),
+      strip.background = element_rect(fill = "grey80", color = NA),
+      legend.title = element_text(face = "bold")
+    )
+}
+
+# --- UI ---
+ui <- page_sidebar(
+  theme = bs_theme(bootswatch = "zephyr"),
+  # App title
+  title = "School KPI Performance",
+  
+  # Sidebar panel for inputs
+  sidebar = sidebar(
+    selectizeInput(
+      inputId = "school",
+      label = "Select School:",
+      choices = sort(unique(data$code_name)),
+      selected = sort(unique(data$code_name)),
+      multiple = FALSE
+    ),
+    checkboxInput(
+      inputId = "show_complex_rings",
+      label = "Highlight schools in same Complex Area",
+      value = FALSE
+    ),
+    selectizeInput(
+      inputId = "KPI",
+      label = "Select KPI:",
+      choices = sort(unique(data$kpi)),
+      selected = sort(unique(data$kpi)),
+      multiple = FALSE
+    ),
+    selectizeInput(
+      inputId = "subgroup",
+      label = "Select Student Subgroup:",
+      choices = sort(unique(data$subgroup_desc)),
+      selected = sort(unique(data$subgroup_desc)),
+      multiple = FALSE
+    ),
+    selectizeInput(
+      inputId = "sy",
+      label = "Select School Year:",
+      choices = sort(unique(data$year)),
+      selected = sort(unique(data$year)),
+      multiple = FALSE
+    )
+  ),
+  
+  # Main area: Tabs
+  tabsetPanel(
+    # 1. Overview (No Change)
+    tabPanel(
+      "Overview",
+      div(
+        h3("What is the purpose of this dashboard?"),
+        p("This dashboard is a tool for HIDOE leaders to dig deeper into how schools and their student subgroups are performing on select Strive HI KPIs.
+          The dashboard uses statistical models trained on the last three years of Strive HI data to identify a school's subgroup's expected performance. It also identifies
+          five (5) comparison schools for each school based on the schools' student demographics, school level(s), and size in order to see how the selected school's subgroup's
+          are performing relative to similar public schools within the state. By comparing a school's actual results to their expected values and that of their peers,
+          we can more accurately identify schools and student subgroups that are over- or underperforming their expectations. This allows
+          us to find areas for further examination, which could lead to valuable insights to inform school improvement processes."),
+        p("Importantly, the models used in this dashboard were designed for informational and exploratory purposes only to inform conversations about school improvement. They should not be used for formal school evaluation purposes or
+          high-stakes decisionmaking."),
+        
+        h3("How to use this dashboard?"),
+        
+        # Updated Text to match new Tab Name
+        h4("Statewide Plot"),
+        p("The statewide plot tab shows how each school and subgroup statewide performed on the Strive HI KPIs relative to its expected value.
+          The colors indicate the percentage of disadvantaged students at the school based on Strive HI, which may differ from other measures. The selected school is shown by a purple circle in the plot, if data for the school are available."),
+        p("Values on the plot that are above the diagonal black line indicate that the school performed higher than was expected by the models.
+          Values below the line in the green shaded area mean that the school performed lower than expected."),
+        
+        # Updated Text to match new Tab Name
+        h4("Comparison Plot"),
+        p("The comparison plot tab shows how each school and its subgroups performed on the Strive HI KPIs relative to its expected value and that of similar comparison schools.
+          To use select the school and the KPI of interest on the drop down menus on the left. The plots show these values:"),
+        tags$ul(
+          tags$li(strong("Observed:"), " the school's actual KPI value."),
+          tags$li(strong("Observed (Comparison):"), " the median (point) and range of the actual KPI values for the school's 5 comparison schools."),
+          tags$li(strong("Expected:"), " the school's predicted value (with 95% credible interval) from the model based on its school-level characteristics."),
+          tags$li(strong("Expected (Comparison):"), " the combined predicted value (with 95% credible interval) from the model of the 5 most similar schools to the selected one.")
+        ),
+        p("Observed values that are within the expected value credible interval range (the error bars) mean that the school performed as expected. Values that are higher than the credible interval mean that that group
+          performed higher than expected, while values below the credible interval mean that the group performed lower than expected."),
+        
+        # Updated Text to match new Tab Name
+        h4("Comparison Table"),
+        p("The table tab shows the same information from the comparison plot tab in tabular form."),
+        
+        h4("Comparison Schools"),
+        p("The comparison schools tab shows the five comparison schools for the selected school, as well as the observed KPI results for all students at the schools for the selected KPI.
+        The table also gives information about how similar the schools are based on their student populations.
+          The locations (when available) of the schools are displayed on the map."),
+        
+        h4("Highest and Lowest Performing Schools"),
+        p("The highest and lowest performing schools tabs show statewide which schools and subgroups for the selected KPI over- and underperformed their expected values the most respectively."),
+        
+        h3("Disclaimer"),
+        p("This dashboard is intended for internal HIDOE use only, though data for subgroups that have fewer than 11 students have been excluded. The values contained in the dashboard are not designed to be predictive of future school performance and are to be used only for informational and exploratory school improvement purposes."),
+        h3("Contact Information"),
+        p("This dashboard was created by the HIDOE Accountability Section. It was last updated September 2025. For questions about the dashboard, contact the Accountability Section at ",
+          tags$a(href = "mailto:571accountability.support@k12.hi.us", "571accountability.support@k12.hi.us."), "")
+      )
+    ),
+    
+    # 2. Statewide Plot (Moved up)
+    tabPanel(
+      "Statewide Plot",
+      plotlyOutput(outputId = "state_plot", height = "900px", width = "80%")
+    ),
+    
+    # 3. Comparison Plot
+    tabPanel(
+      "Comparison Plot",
+      plotOutput("plot", height = "900px", width = "80%")
+    ),
+    
+    # 4. Comparison Table
+    tabPanel(
+      "Comparison Table",
+      gt_output("table")
+    ),
+    
+    # 5. Comparison Schools
+    tabPanel(
+      "Comparison Schools",
+      div(p("Note: For the schools to show up on the map, please change the school value.")),
+      gt_output("table_comp"),
+      div(style = "display:flex; justify-content:center;",
+          div(style = "width:60%;",
+              mapdeckOutput("map", height = "800")
+          )
+      )
+    ),
+    
+    # 6. Highest Performing
+    tabPanel(
+      "Highest Performing",
+      div(p("The school-level subgroups in the table below outperformed their expected values the most.")),
+      gt_output("table_high")
+    ),
+    
+    # 7. Lowest Performing
+    tabPanel(
+      "Lowest Performing",
+      div(p("The school-level subgroups in the table below underperformed their expected values the most.")),
+      gt_output("table_low")
+    ),
+    
+    # 8. Technical Details
+    tabPanel(
+      "Technical Details",
+      div(
+        h1("Technical Details"),
+        
+        h2("Creating the Expected Values"),
+        p(HTML(
+          "The expected values were created using school-level  <a href='https://lightgbm.readthedocs.io/en/latest/R/index.html' target='_blank'>lightGBM</a> machine learning models for each KPI across SY 2022–23, 2023–24, and 2024–25.
+          The models included a variety of school-level variables that describe the school's student population and geographic location. The models were tuned using 5-fold cross-validation and 100 different combinations of hyperparameters.
+          The model that had the lowest root mean square error (RMSE) was kept for each KPI.
+      "
+        )),
+        
+        h2("Determining Comparison Schools"),
+        p("Five schools that had similar student populations and school characteristics were identified for each school. We used 2025 school-level measures of enrollment size, school level (including elementary, middle, high, and combinations of these three for multilevel schools), and the same set of demographic percentages that were described above for the models to identify comparison schools.
+          These inputs were compared with the Gower dissimilarity metric–a distance metric that handles mixed numeric and categorical data and places variables on a common scale and that describes the percent similarity of schools to each other. For each school we ranked all other schools by Gower distance and picked the five nearest peers (excluding the school itself).")
+      )
+    )
+  )
+)
+
+# --- SERVER ---
+server <- function(input, output) {
+  
+  output$plot <-
+    renderPlot(
+      {
+        
+        data_selected <- data %>%
+          filter(
+            kpi == input$KPI) %>%
+          select(kpi, year, sch_code, subgroup_desc, rate_trunc)
+        
+        comp_observed <- qs2::qs_read("../data/school_comparison_groups_names.qs2") %>%
+          mutate(code_name = paste0(SchCode," - ",`School Name`)) %>%
+          left_join(data_selected, by = c("SchCode" = "sch_code")) %>%
+          select(-kpi) %>%
+          rename(Observed = rate_trunc) %>%
+          left_join(data_selected, by = c("Comparison SchCode" = "sch_code", "subgroup_desc", "year")) %>%
+          rename(`Comparison Observed` = rate_trunc, `Demographics Similarity Value` = `Similarity Value`, KPI = kpi) %>%
+          filter(code_name == input$school) %>%
+          select(SchCode, year, subgroup_desc, `Comparison Observed`) %>%
+          mutate(median_comp = `Comparison Observed`, min_comp = `Comparison Observed`, max_comp = `Comparison Observed`) %>%
+          janitor::clean_names() %>% distinct()
+        
+        pd <- position_dodge(width = 0.5)
+        
+        data %>%
+          filter(code_name == input$school,
+                 kpi == input$KPI) %>%
+          left_join(comp_observed) %>%
+          mutate(year = case_when(
+            year == "2022" ~ "2021–22",
+            year == "2023" ~ "2022–23",
+            year == "2024" ~ "2023–24",
+            year == "2025" ~ "2024–25",
+            TRUE ~ year
+          )) %>%
+          
+          mutate(year = factor(year,
+                               levels = c("2019–20","2020–21","2021–22","2022–23","2023–24","2024–25"))) %>%
+          { bind_rows(
+            mutate(., year = year, subgroup_desc = subgroup_desc,
+                   type = "Expected", value = .epred_school,
+                   lower = .lower_school, upper = .upper_school,
+                   .keep = "none"),
+            mutate(., year = year, subgroup_desc = subgroup_desc,
+                   type = "Observed", value = rate_trunc,
+                   lower = rate_trunc, upper = rate_trunc,
+                   .keep = "none"),
+            mutate(., year = year, subgroup_desc = subgroup_desc,
+                   type = "Expected (Comparison)", value = .epred_comparison,
+                   lower = .lower_comparison, upper = .upper_comparison,
+                   .keep = "none"),
+            mutate(., year = year, subgroup_desc = subgroup_desc,
+                   type = "Observed (Comparison)", value = median_comp,
+                   lower = min_comp, upper = max_comp,
+                   .keep = "none")
+          )
+          } %>%
+          mutate(type = ordered(type, levels = c("Expected","Observed", "Expected (Comparison)", "Observed (Comparison)"))) %>%
+          ggplot(aes(x = year, y = value, color = type, group = type)) +
+          geom_point(position = pd, size = 3) +
+          geom_errorbar(aes(ymin = lower, ymax = upper), position = pd, width = 0.2, alpha = 1, linewidth = 1.25) +
+          facet_wrap(~subgroup_desc) +
+          scale_y_continuous(labels = scales::percent, limits = c(0, 1), breaks = seq(0, 1, 0.25)) +
+          paletteer::scale_color_paletteer_d("fishualize::Etheostoma_spectabile",  name = "",
+                                             breaks = c("Expected","Observed", "Expected (Comparison)", "Observed (Comparison)")) +
+          labs(x = "", y = "KPI Value") +
+          
+          theme_clean() +
+          theme(
+            plot.title   = element_text(size = 28, face = "bold"),
+            axis.title   = element_text(size = 20),
+            axis.text    = element_text(size = 18),
+            strip.text   = element_text(size = 20),
+            legend.text  = element_text(size = 18),
+            legend.title = element_text(size = 18),
+            legend.key.size = grid::unit(1.2, "lines")
+          ) +
+          ggtitle(glue::glue("{data %>% filter(code_name == input$school) %>% select(common_name) %>%distinct %>% unlist} {input$KPI}"))
+      }
+    )
+  
+  output$state_plot <-
+    renderPlotly(
+      {
+        selected_school <- input$school
+        
+        # Find the school's Complex Area from complex_lookup
+        selected_complex_area <- complex_lookup %>%
+          filter(SchCode == substr(selected_school, 1, 3)) %>%
+          pull(ComplexAreaName) %>%
+          unique()
+        
+        # If no ComplexAreaName found, set to NA
+        if (length(selected_complex_area) == 0) {
+          selected_complex_area <- NA_character_
+        }
+        
+        # Merge selected complex area back to predictions
+        plot_data <- preds %>%
+          left_join(perc_disadv, by = c("sch_code" = "SchCode")) %>%
+          left_join(complex_lookup, by = c("sch_code" = "SchCode")) %>%
+          mutate(selected_complex_area = selected_complex_area) %>%
+          filter(
+            year == input$sy,
+            kpi == input$KPI,
+            subgroup_desc == input$subgroup
+          ) %>%
+          mutate(
+            `Actual KPI Value` = rate_trunc,
+            `Expected KPI Value` = .epred_school,
+            `Percent Disadvantaged` = perc_disadv,
+            `School Name` = common_name
+          
+          )
+        
+        state_plot <- plot_data %>%
+          ggplot(aes(
+            x = `Expected KPI Value`,
+            y = `Actual KPI Value`,
+            color = `Percent Disadvantaged`,
+            label = `School Name`,
+            text = paste0(
+              "School: ", `School Name`, "<br>",
+              "Actual: ", scales::percent(`Actual KPI Value`, accuracy = 0.1), "<br>",
+              "Expected: ", scales::percent(`Expected KPI Value`, accuracy = 0.1), "<br>"
+            )
+          )) +
+          annotate(geom = "polygon", x = c(0, 0, 1), y = c(0, 1, 1), fill = "#228B22", alpha = 0.1) +
+          geom_point()
+        
+        if (isTRUE(input$show_complex_rings)) {
+          state_plot <- state_plot +
+            geom_point(
+              data = plot_data %>%
+                filter(!is.na(selected_complex_area)) %>%
+                filter(ComplexAreaName == selected_complex_area, code_name != input$school),
+              aes(x = `Expected KPI Value`, y = `Actual KPI Value`),
+              inherit.aes = FALSE,
+              shape = 1,
+              size = 4,
+              colour = "hotpink",
+              stroke = .3
+            )
+        }
+        
+        state_plot <- state_plot +
+          geom_point(
+            data = plot_data %>% filter(code_name == input$school),
+            pch = 21,
+            size = 4,
+            colour = "purple"
+          ) +
+          theme_clean() +
+          scale_y_continuous(limits = c(0,1), breaks = seq(0,1,.25), labels = scales::percent, name = "Actual KPI Value") +
+          scale_x_continuous(limits = c(0,1), breaks = seq(0,1,.25), labels = scales::percent, name = "Expected KPI Value") +
+          paletteer::scale_color_paletteer_c("ggthemes::Orange-Blue Diverging", direction = -1, name = "% Disadvantaged", labels = scales::percent) +
+          geom_abline(slope = 1, intercept = 0) +
+          annotate("text", x = 0.3, y = .7, label = "Higher than expected", color = "#228B22") +
+          annotate("text", x = 0.65, y = .15, label = "Lower than expected") +
+          ggtitle(glue::glue("{input$school} - {input$KPI} - {input$subgroup}"))
+        
+        plotly::ggplotly(state_plot, tooltip = "text")
+      }
+    )
+  
+  
+  
+  
+  
+  output$table <-
+    render_gt(
+      {
+        data %>%
+          filter(code_name == input$school,
+                 kpi == input$KPI) %>%
+          mutate(year = case_when(
+            year == "2022" ~ "2021–22",
+            year == "2023" ~ "2022–23",
+            year == "2024" ~ "2023–24",
+            year == "2025" ~ "2024–25",
+            TRUE ~ year
+          )) %>%
+          mutate(year = factor(year,
+                               levels = c("2019–20","2020–21","2021–22","2022–23","2023–24","2024–25"))) %>%
+          select(year, subgroup_desc, rate_trunc, .epred_school, .epred_comparison) %>%
+          rename(`Observed` = rate_trunc, Expected = .epred_school, Comparison = .epred_comparison, Subgroup = subgroup_desc) %>%
+          pivot_wider(names_from = year, values_from = c(Observed,Expected,Comparison)) %>%
+          select(Subgroup, ends_with("23"), ends_with("24"), ends_with("25")) %>%
+          gt::gt() %>%
+          gt::tab_spanner_delim(delim = "_", reverse = TRUE) %>%
+          gt::fmt_percent(decimals = 1) %>%
+          gt::sub_missing()
+      }
+    )
+  
+  output$table_comp <-
+    render_gt(
+      {
+        data_selected <- data %>%
+          filter(year == input$sy, subgroup_desc == input$subgroup,
+                 kpi == input$KPI) %>%
+          select(kpi, sch_code, rate_trunc)
+        
+        qs2::qs_read("../data/school_comparison_groups_names.qs2") %>%
+          mutate(code_name = paste0(SchCode," - ",`School Name`)) %>%
+          mutate(`Similarity Value` = 1 - `Similarity Value`) %>%
+          left_join(data_selected, by = c("SchCode" = "sch_code")) %>%
+          select(-kpi) %>%
+          rename(Observed = rate_trunc) %>%
+          left_join(data_selected, by = c("Comparison SchCode" = "sch_code")) %>%
+          rename(`Comparison Observed` = rate_trunc, `Demographics Similarity Value` = `Similarity Value`, KPI = kpi) %>%
+          filter(code_name == input$school) %>%
+          select(KPI, SchCode:`Demographics Similarity Value`, Observed,  `Comparison Observed`) %>%
+          gt::gt() %>%
+          gt::fmt_percent(`Demographics Similarity Value`, decimals = 1) %>%
+          gt::fmt_percent(ends_with("Observed"), decimals = 1) %>%
+          gt::sub_missing() %>%
+          gt::tab_spanner(
+            label = input$subgroup,
+            columns = c(
+              Observed, `Comparison Observed`
+            )
+          )
+        
+      })
+  
+  output$table_high <-
+    render_gt(
+      {
+        data %>% filter(year == input$sy,
+                        rate_trunc > .upper_school,
+                        kpi == input$KPI,
+                        subgroup_desc == input$subgroup) %>%
+          mutate(diff_expected = rate_trunc - .upper_school,
+                 diff_expected2 = rate_trunc - .epred_school) %>%
+          slice_max(diff_expected, n = 20) %>%
+          select(kpi, sch_code, common_name, subgroup_desc, rate_trunc, .epred_school, diff_expected2) %>%
+          rename(`Observed` = rate_trunc, Expected = .epred_school, Subgroup = subgroup_desc, KPI = kpi, `School Code` = sch_code, `School Name` = common_name, Difference = diff_expected2) %>%
+          arrange(desc(`Difference`)) %>%
+          gt::gt() %>%
+          gt::fmt_percent(decimals = 1) %>%
+          gt::sub_missing()
+      }
+    )
+  
+  output$table_low <-
+    render_gt(
+      {
+        data %>% filter(year == input$sy,
+                        rate_trunc < .lower_school,
+                        kpi == input$KPI,
+                        subgroup_desc == input$subgroup) %>%
+          mutate(diff_expected = rate_trunc - .lower_school,
+                 diff_expected2 = rate_trunc - .epred_school) %>%
+          slice_min(diff_expected, n = 20) %>%
+          select(kpi, sch_code, common_name, subgroup_desc, rate_trunc, .epred_school, diff_expected2) %>%
+          rename(`Observed` = rate_trunc, Expected = .epred_school, Subgroup = subgroup_desc, KPI = kpi, `School Code` = sch_code, `School Name` = common_name, Difference = diff_expected2) %>%
+          arrange(`Difference`) %>%
+          gt::gt() %>%
+          gt::fmt_percent(decimals = 1) %>%
+          gt::sub_missing()
+      }
+    )
+  
+  set_token("pk.eyJ1IjoicmVudHpiIiwiYSI6ImNtY3ppbHByZDBzaGEyanB0NHRwOGwxNW4ifQ.WninG-4w7U0go45qzOp0sg")
+  output$map <- renderMapdeck({
+    mapdeck(
+      style = mapdeck_style('dark'),
+      location = c(-157.9, 21.4),
+      zoom = 9,
+      pitch = 0
+    )
+  })
+  
+  observeEvent(input$school, {
+    data_shp_selected <- qs2::qs_read("../data/school_shp_selected.qs2") %>%
+      filter(code_name == input$school)
+    
+    data_shp_selected$lat <- st_coordinates(st_transform(data_shp_selected$geometry, 4326))[,2]
+    data_shp_selected$lon <- st_coordinates(st_transform(data_shp_selected$geometry, 4326))[,1]
+    
+    mapdeck_update(map_id = "map") %>%
+      add_scatterplot(
+        data = data_shp_selected,
+        lat = "lat", lon = "lon",
+        tooltip = "sch_name",
+        palette = "cm",
+        radius = 800,
+        fill_colour = "type",
+        layer_id = "scatter_layer",
+        legend = TRUE
+      )
+  }, ignoreInit = FALSE, ignoreNULL = FALSE)
+  
+}
+
+shinyApp(ui = ui, server = server)
